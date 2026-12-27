@@ -1,0 +1,326 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASCII video maker</title>
+<style>
+  body { margin: 0; padding: 16px; background: #0b0b0b; color: #eee; font: 15px system-ui, sans-serif; text-align: center; }
+  #drop { border: 2px dashed #666; border-radius: 12px; padding: 40px 16px; max-width: 640px; margin: 0 auto 16px; cursor: pointer; }
+  #drop.over { border-color: #fff; background: #1a1a1a; }
+  .bar { display: flex; flex-wrap: wrap; gap: 16px; justify-content: center; align-items: center; margin-bottom: 12px; }
+  select, button { background: #222; color: #eee; border: 1px solid #555; border-radius: 6px; padding: 6px 12px; font: inherit; }
+  button { cursor: pointer; }
+  button:disabled { opacity: .4; cursor: default; }
+  canvas { max-width: 100%; max-height: 72vh; background: #000; }
+  #original video { max-width: 320px; max-height: 240px; }
+  #status { color: #ffd75e; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<h1>ASCII video maker</h1>
+<div id="drop">Drop a video here, or click to choose one<br><small>A demo is playing below until you add your own. Nothing is uploaded.</small></div>
+<input id="file" type="file" accept="video/*" hidden>
+
+<div id="tools">
+  <div class="bar">
+    <label>Style <select id="style">
+      <option value="ascii">ASCII letters</option>
+      <option value="dots">Halftone dots</option>
+      <option value="dither">Retro dither</option>
+    </select></label>
+    <label>Detail <input id="detail" type="range" min="60" max="220" value="130"></label>
+    <label>Contrast <input id="contrast" type="range" min="0.6" max="2.2" step="0.1" value="1.3"></label>
+    <label><input id="invert" type="checkbox"> Invert</label>
+    <label>Music volume <input id="volume" type="range" min="0" max="100" value="0"> <span id="volumeText">Off</span></label>
+  </div>
+  <div class="bar">
+    <button id="play">Pause</button>
+    <button id="save">Save video</button>
+    <span id="status"></span>
+  </div>
+  <canvas id="out"></canvas>
+  <div id="original" hidden><p>Your original video:</p></div>
+</div>
+
+<script>
+const $ = id => document.getElementById(id);
+const video = document.createElement('video');
+video.loop = true;
+video.playsInline = true;
+video.controls = true;
+video.muted = true;                                       // silent until the slider is moved up
+
+const out = $('out'), ctx = out.getContext('2d');
+const small = document.createElement('canvas');           // one pixel per character or dot
+const sctx = small.getContext('2d', { willReadFrequently: true });
+
+const CHARS = ' .:-=+*#%@';                               // dark to bright
+const BAYER = [0, 8, 2, 10, 12, 4, 14, 6, 3, 11, 1, 9, 15, 7, 13, 5];
+let darkSince = null, warned = false, fileName = '';
+let recorder = null, audio = null, url = null;
+
+/* ---------- loading ---------- */
+const drop = $('drop');
+drop.onclick = () => $('file').click();
+$('file').onchange = e => load(e.target.files[0]);
+['dragenter', 'dragover'].forEach(n => addEventListener(n, e => { e.preventDefault(); drop.classList.add('over'); }));
+['dragleave', 'drop'].forEach(n => addEventListener(n, e => { e.preventDefault(); drop.classList.remove('over'); }));
+addEventListener('drop', e => load(e.dataTransfer.files[0]));
+
+function load(file) {
+  if (!file || recorder) return;
+  if (url) URL.revokeObjectURL(url);
+  url = URL.createObjectURL(file);
+  video.src = url;
+  fileName = file.name;
+  darkSince = null;
+  video.onloadeddata = () => {
+    useDemo = false;
+    $('original').appendChild(video);
+    $('original').hidden = false;
+    const scale = Math.min(1, 1280 / Math.max(video.videoWidth, video.videoHeight));
+    out.width = Math.round(video.videoWidth * scale / 2) * 2;    // even sizes for video encoders
+    out.height = Math.round(video.videoHeight * scale / 2) * 2;
+    $('status').textContent = '';
+    start();
+  };
+  video.onerror = () => $('status').textContent = $('drop').textContent = 'This browser cannot open that video. Try an MP4 (H.264) or WebM file.';
+}
+
+function start() {
+  video.play().catch(() => { video.muted = true; video.play(); });
+  $('play').textContent = 'Pause';
+}
+
+/* ---------- built-in demo: a pair of eyes that look around and blink ---------- */
+const demo = document.createElement('canvas');
+demo.width = 960; demo.height = 540;
+const dctx = demo.getContext('2d');
+let useDemo = true, demoPaused = false, demoTime = 0, last = null;
+
+function oval(x, y, rx, ry, colour) {
+  dctx.fillStyle = colour;
+  dctx.beginPath();
+  dctx.ellipse(x, y, rx, ry, 0, 0, 2 * Math.PI);
+  dctx.fill();
+}
+
+function drawDemo(t) {
+  const skin = dctx.createRadialGradient(480, 250, 50, 480, 270, 560);
+  skin.addColorStop(0, '#d8d8d8');
+  skin.addColorStop(1, '#333');
+  dctx.fillStyle = skin;
+  dctx.fillRect(0, 0, 960, 540);
+
+  const look = 28 * Math.sin(t * Math.PI / 3);                   // one full look every 6 seconds
+  const phase = t % 3;
+  const open = phase > 2.7 ? Math.abs(phase - 2.85) / 0.15 : 1;  // a blink every 3 seconds
+
+  for (const x of [270, 690]) {
+    dctx.strokeStyle = '#111';
+    dctx.lineCap = 'round';
+    dctx.lineWidth = 26;
+    dctx.beginPath();                                            // eyebrow
+    dctx.moveTo(x - 140, 165);
+    dctx.quadraticCurveTo(x, 90 + 8 * Math.sin(t), x + 140, 160);
+    dctx.stroke();
+
+    dctx.save();
+    dctx.beginPath();                                            // eye opening
+    dctx.moveTo(x - 135, 290);
+    dctx.quadraticCurveTo(x, 290 - 130 * open, x + 135, 290);
+    dctx.quadraticCurveTo(x, 290 + 90 * open, x - 135, 290);
+    dctx.fillStyle = '#f4f4f4';
+    dctx.fill();
+    dctx.lineWidth = 16;
+    dctx.stroke();
+    dctx.clip();
+    oval(x + look, 282, 58, 58, '#555');
+    oval(x + look, 282, 28, 28, '#000');
+    oval(x + look + 18, 264, 12, 12, '#fff');
+    dctx.restore();
+  }
+  oval(480, 455, 60, 16, '#666');                                // tip of the nose
+}
+
+/* ---------- drawing one frame ---------- */
+function draw() {
+  if (!useDemo && video.readyState < 2) return;
+  const source = useDemo ? demo : video;
+  if (useDemo) drawDemo(demoTime);
+  const style = $('style').value;
+  const cols = +$('detail').value * (style === 'dither' ? 2 : 1);
+  const cellW = out.width / cols;
+  const cellH = cellW * (style === 'ascii' ? 1.7 : 1);    // letters are taller than wide
+  const rows = Math.max(1, Math.round(out.height / cellH));
+
+  if (small.width !== cols || small.height !== rows) { small.width = cols; small.height = rows; }
+  sctx.drawImage(source, 0, 0, cols, rows);
+  const img = sctx.getImageData(0, 0, cols, rows), px = img.data;
+
+  // brightness of every cell, 0 (black) to 1 (white)
+  const contrast = +$('contrast').value, invert = $('invert').checked;
+  const lum = new Float32Array(cols * rows);
+  for (let i = 0; i < lum.length; i++) {
+    let v = (0.299 * px[i * 4] + 0.587 * px[i * 4 + 1] + 0.114 * px[i * 4 + 2]) / 255;
+    v = Math.min(1, Math.max(0, (v - 0.5) * contrast + 0.5));
+    lum[i] = invert ? 1 - v : v;
+  }
+  checkForBlack(px);
+
+  ctx.fillStyle = '#000';
+  ctx.fillRect(0, 0, out.width, out.height);
+  ctx.fillStyle = '#fff';
+  const stepY = out.height / rows;
+
+  if (style === 'ascii') {
+    ctx.font = `bold ${stepY}px "DejaVu Sans Mono", "Courier New", monospace`;
+    ctx.textBaseline = 'top';
+    const stretch = out.width / (ctx.measureText('M').width * cols);
+    ctx.save();
+    ctx.scale(stretch, 1);
+    for (let y = 0; y < rows; y++) {
+      let line = '';
+      for (let x = 0; x < cols; x++) line += CHARS[Math.round(lum[y * cols + x] * (CHARS.length - 1))];
+      ctx.fillText(line, 0, y * stepY);
+    }
+    ctx.restore();
+  } else if (style === 'dots') {
+    ctx.beginPath();
+    for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+      const r = Math.sqrt(lum[y * cols + x]) * cellW * 0.6;
+      const cx = (x + 0.5) * cellW, cy = (y + 0.5) * stepY;
+      if (r > 0.3) { ctx.moveTo(cx + r, cy); ctx.arc(cx, cy, r, 0, 2 * Math.PI); }
+    }
+    ctx.fill();
+  } else {
+    for (let y = 0; y < rows; y++) for (let x = 0; x < cols; x++) {
+      const i = y * cols + x;
+      const on = lum[i] > (BAYER[(y % 4) * 4 + x % 4] + 0.5) / 16 ? 255 : 0;
+      px[i * 4] = px[i * 4 + 1] = px[i * 4 + 2] = on;
+      px[i * 4 + 3] = 255;
+    }
+    sctx.putImageData(img, 0, 0);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(small, 0, 0, out.width, out.height);
+  }
+}
+
+function tick(now) {
+  if (useDemo && !demoPaused && last !== null) demoTime += (now - last) / 1000;
+  last = now;
+  draw();
+  requestAnimationFrame(tick);
+}
+out.width = demo.width;
+out.height = demo.height;
+requestAnimationFrame(tick);
+
+// tells the user when the frames coming out of their video are completely black
+function checkForBlack(px) {
+  if (useDemo || recorder) return;
+  let brightest = 0;
+  for (let i = 0; i < px.length; i += 4) brightest = Math.max(brightest, px[i], px[i + 1], px[i + 2]);
+  if (brightest > 24) {
+    darkSince = null;
+    if (warned) { $('status').textContent = ''; warned = false; }
+  } else {
+    darkSince ??= performance.now();
+    if (performance.now() - darkSince > 2000) {
+      $('status').textContent = fileName + ': the picture is black. If the original below is black too, '
+        + 'your browser cannot decode it (or the clip is dark here). Try another browser or an H.264 MP4.';
+      warned = true;
+    }
+  }
+}
+
+/* ---------- buttons ---------- */
+$('play').onclick = () => {
+  if (useDemo) {
+    demoPaused = !demoPaused;
+    $('play').textContent = demoPaused ? 'Play' : 'Pause';
+    return;
+  }
+  if (video.paused) start();
+  else { video.pause(); $('play').textContent = 'Play'; }
+};
+
+// sound goes: video -> volume knob -> speakers and recorder
+function setUpSound() {
+  try {
+    if (!audio) {
+      const ac = new AudioContext();
+      const source = ac.createMediaElementSource(video);
+      const knob = ac.createGain();
+      const dest = ac.createMediaStreamDestination();
+      source.connect(knob);
+      knob.connect(dest);
+      knob.connect(ac.destination);
+      audio = { ac, knob, dest };
+    }
+    audio.ac.resume();
+  } catch (e) { $('status').textContent = 'Sound is not available in this browser.'; }
+}
+
+function applyVolume() {
+  const level = +$('volume').value;
+  $('volumeText').textContent = level ? level + '%' : 'Off';
+  if (level) setUpSound();
+  if (audio) audio.knob.gain.value = level / 100;
+  video.volume = 1;
+  video.muted = level === 0;
+}
+$('volume').oninput = applyVolume;
+// the small player cannot override the slider
+video.onvolumechange = () => {
+  const muted = +$('volume').value === 0;
+  if (video.muted !== muted) video.muted = muted;
+  if (video.volume !== 1) video.volume = 1;
+};
+
+$('save').onclick = async () => {
+  const stream = new MediaStream([...out.captureStream(30).getVideoTracks(), ...(useDemo || !+$('volume').value || !audio ? [] : audio.dest.stream.getAudioTracks())]);
+  const type = ['video/mp4;codecs=avc1,mp4a.40.2', 'video/webm;codecs=vp9,opus', 'video/webm']
+    .find(t => MediaRecorder.isTypeSupported(t));
+  const chunks = [];
+  $('save').disabled = $('play').disabled = true;
+  $('status').textContent = 'Recording... keep this tab open and visible.';
+
+  const isDemo = useDemo;
+  if (isDemo) {
+    demoPaused = false;
+    demoTime = 0;
+  } else {
+    video.pause();
+    video.loop = false;
+    applyVolume();
+    if (video.currentTime > 0) {
+      await new Promise(done => { video.onseeked = done; video.currentTime = 0; });
+    }
+  }
+  draw();
+
+  recorder = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 8e6 });
+  recorder.ondataavailable = e => chunks.push(e.data);
+  recorder.onstop = () => {
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob(chunks, { type }));
+    link.download = 'ascii_video.' + (type.includes('mp4') ? 'mp4' : 'webm');
+    link.click();
+    $('status').textContent = 'Saved as ' + link.download + ' in your Downloads folder.';
+    $('save').disabled = $('play').disabled = false;
+    recorder = null;
+    if (isDemo) { $('play').textContent = 'Pause'; return; }
+    video.loop = true;
+    start();
+  };
+  video.onended = () => { if (recorder && recorder.state === 'recording') recorder.stop(); };
+  recorder.start();
+  if (isDemo) setTimeout(() => recorder.stop(), 6000);
+  else video.play();
+};
+</script>
+</body>
+</html>
